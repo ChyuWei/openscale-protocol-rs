@@ -1,11 +1,12 @@
-use anyhow::{Context, Result, bail, ensure};
+mod runner;
+use anyhow::{Context, Result, ensure};
 use blekit::{BleDevice, BleScanner, DeviceFilter, ScannedDevice};
 use openscale_protocol::{
     DeviceInfo, GattCharacteristic, GattProfile, ModelRegistry, ProtocolAction as A,
-    ProtocolInput as I, models::keep::se,
+    models::keep::se,
 };
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::time::{Instant, timeout, timeout_at};
+use std::time::Duration;
+use tokio::time::timeout;
 
 fn info(d: &ScannedDevice) -> DeviceInfo {
     DeviceInfo {
@@ -43,97 +44,44 @@ async fn run_session(device: &mut BleDevice, info_only: bool) -> Result<()> {
     } else {
         descriptor.create_session(Default::default())?
     };
-    let mut rx = device.take_notifications()?;
-    let now_unix_secs = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    let mut input = I::Connected { now_unix_secs };
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let mut timer = None;
     let mut received = false;
     let mut replies = 0;
-    'run: loop {
-        for action in session.handle(input) {
-            match action {
-                A::Subscribe {
-                    service,
-                    characteristic,
-                } => {
-                    timeout(
-                        Duration::from_secs(5),
-                        device.subscribe(service, characteristic),
-                    )
-                    .await??;
-                    if !info_only {
-                        eprintln!("已连接，监听实时重量 60 秒。");
-                    }
-                }
-                A::Write {
-                    service,
-                    characteristic,
-                    data,
-                    with_response: false,
-                } => {
-                    timeout(
-                        Duration::from_secs(5),
-                        device.write(
-                            service,
-                            characteristic,
-                            &data,
-                            blekit::WriteMode::WithoutResponse,
-                        ),
-                    )
-                    .await??;
-                }
-                A::SetTimer { id, delay_ms } => {
-                    timer = Some((id, Instant::now() + Duration::from_millis(delay_ms)))
-                }
-                A::CancelTimer(id) if timer.is_some_and(|(current, _)| current == id) => {
-                    timer = None
-                }
-                A::EmitLiveWeight { weight_kg } => {
-                    println!("实时 {weight_kg:.2} kg");
-                    received = true;
-                }
-                A::EmitMeasurement(m) => {
-                    println!("秤已保存 {:.2} kg", m.weight_kg);
-                    received = true;
-                }
-                A::EmitBattery { percent } => {
-                    println!("电量 {percent}%");
-                    replies += 1;
-                }
-                A::EmitDeviceTime { unix_secs } => {
-                    println!("设备时间戳 {unix_secs}");
-                    replies += 1;
-                }
-                A::EmitDeviceInfo { fields } => {
-                    println!("设备信息 {}", fields.join(" / "));
-                    replies += 1;
-                }
-                A::EmitCachedMeasurement(m) => {
-                    println!(
-                        "秤内最近记录 {:.2} kg  时间戳 {}",
-                        m.weight_kg,
-                        m.timestamp_unix_secs.context("缺少记录时间")?
-                    );
-                    replies += 1;
-                }
-                A::Disconnect => break 'run,
-                A::Fail(e) => return Err(e.into()),
-                _ => bail!("未支持的 SE 动作"),
-            }
-        }
-        let until = timer.map_or(deadline, |(_, at)| deadline.min(at));
-        input = match timeout_at(until, rx.next()).await {
-            Ok(Some(n)) => I::Notification {
-                service: n.service,
-                characteristic: n.characteristic,
-                data: n.value,
-            },
-            Err(_) if until < deadline => I::TimerFired(timer.take().unwrap().0),
-            _ => break,
-        };
+    if !info_only {
+        eprintln!("已连接，监听实时重量 60 秒。");
     }
-    session.handle(I::Disconnected);
+    runner::run(device, session.as_mut(), |action| match action {
+        A::EmitLiveWeight { weight_kg } => {
+            println!("实时 {weight_kg:.2} kg");
+            received = true;
+        }
+        A::EmitMeasurement(m) => {
+            println!("秤已保存 {:.2} kg", m.weight_kg);
+            received = true;
+        }
+        A::EmitBattery { percent } => {
+            println!("电量 {percent}%");
+            replies += 1;
+        }
+        A::EmitDeviceTime { unix_secs } => {
+            println!("设备时间戳 {unix_secs}");
+            replies += 1;
+        }
+        A::EmitDeviceInfo { fields } => {
+            println!("设备信息 {}", fields.join(" / "));
+            replies += 1;
+        }
+        A::EmitCachedMeasurement(m) => {
+            println!(
+                "历史记录 {:.2} kg  时间戳 {}",
+                m.weight_kg,
+                m.timestamp_unix_secs
+                    .map_or_else(|| "-".to_owned(), |t| t.to_string())
+            );
+            replies += 1;
+        }
+        _ => {}
+    })
+    .await?;
     if info_only {
         ensure!(replies > 0, "设备未返回有效查询结果");
     } else {
