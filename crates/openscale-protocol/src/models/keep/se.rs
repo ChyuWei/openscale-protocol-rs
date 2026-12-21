@@ -231,7 +231,14 @@ impl Session {
             (BATTERY, &[percent @ 0..=100]) => out.push(A::EmitBattery { percent }),
             (HISTORY, _) => {
                 let records = parse_history(bytes).ok_or(OperationError::Other)?;
-                self.baseline = records.iter().map(|r| r.sample.device_time).max();
+                // Valid timestamps are positive. None means the query failed or never ran.
+                self.baseline = Some(
+                    records
+                        .iter()
+                        .map(|r| r.sample.device_time)
+                        .max()
+                        .unwrap_or(0),
+                );
                 out.extend(
                     records
                         .iter()

@@ -520,3 +520,25 @@ fn history_mode_never_starts_a_weighing_or_uploads_a_profile() {
         ]
     ));
 }
+
+#[test]
+fn first_weighing_can_be_confirmed_after_successful_empty_history_only() {
+    for (status, empty) in [(128, true), (1, false)] {
+        let mut s = se::DESCRIPTOR.create_session(Default::default()).unwrap();
+        s.handle(I::Connected { now_unix_secs: 0 });
+        s.handle(I::TimerFired(TimerId(10)));
+        s.handle(I::TimerFired(TimerId(3)));
+        s.handle(notify(&[2, 83, 32, 0, 0, status]));
+        s.handle(I::TimerFired(TimerId(231)));
+        let a = s.handle(live());
+        if empty {
+            let query = s.handle(I::TimerFired(timer(&a)));
+            assert!(matches!(&query[0],A::Write{data,..} if data==&[1,83,32,0,0]));
+            assert!(
+                matches!(s.handle(stored(2,0xc8)).as_slice(), [A::CancelTimer(_),A::EmitMeasurement(m),A::Disconnect] if m.weight_kg==65.)
+            );
+        } else {
+            assert!(!a.iter().any(|a| matches!(a, A::SetTimer { .. })));
+        }
+    }
+}

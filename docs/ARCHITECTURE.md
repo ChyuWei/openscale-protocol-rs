@@ -160,7 +160,7 @@ pub struct ModelMatch {
 | Type | Responsibility | Variants (v0.1, `#[non_exhaustive]`) |
 | :--- | :--- | :--- |
 | `OperationError` | Host failed to execute a requested action | `NotConnected`, `Timeout`, `NotFound`, `PermissionDenied`, `Unsupported`, `Other` |
-| `ProtocolError` | Protocol itself cannot start or continue | `MissingProfileField(&'static str)`, `HandshakeFailed`, `HandshakeTimeout`, `OperationFailed(OperationError)`, `UnsupportedModel` |
+| `ProtocolError` | Protocol itself cannot start or continue | `MissingProfileField(&'static str)`, `InvalidProfileField(&'static str)`, `InsufficientEntropy`, `HandshakeFailed`, `HandshakeTimeout`, `OperationFailed(OperationError)`, `UnsupportedModel` |
 
 ### Inputs (`ProtocolInput`) & Actions (`ProtocolAction`)
 
