@@ -1,10 +1,15 @@
+mod output;
 mod runner;
 use anyhow::{Context, Result, ensure};
 use blekit::{BleDevice, BleScanner, DeviceFilter, ScannedDevice};
+use clap::{Parser, ValueEnum};
+use openscale_protocol::{Date, Gender, UserProfile, bia};
 use openscale_protocol::{
     DeviceInfo, GattCharacteristic, GattProfile, ModelRegistry, ProtocolAction as A,
     models::keep::se,
 };
+use output::Report;
+use std::path::PathBuf;
 use std::time::Duration;
 use tokio::time::timeout;
 
@@ -17,7 +22,68 @@ fn info(d: &ScannedDevice) -> DeviceInfo {
     }
 }
 
-async fn run_session(device: &mut BleDevice, info_only: bool) -> Result<()> {
+#[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq)]
+enum Command {
+    /// 读取广播中的最近记录
+    Scan,
+    /// 查询设备和历史记录
+    Info,
+    /// 读取全部离线记录，不清除秤内数据
+    History,
+    /// 监听实时重量，确认后输出最终记录
+    Listen,
+}
+
+#[derive(Parser, Debug)]
+#[command(about = "Keep SE 体重秤")]
+struct Args {
+    #[arg(value_enum, default_value = "scan")]
+    command: Command,
+    #[arg(value_name = "设备名或ID")]
+    target: Option<String>,
+    /// 身高（厘米），只用于本地估算
+    #[arg(long,value_parser=clap::value_parser!(u16).range(90..=220))]
+    height: Option<u16>,
+    /// 出生日期 YYYY-MM-DD
+    #[arg(long,value_parser=parse_birth)]
+    birth: Option<Date>,
+    /// 性别 male / female
+    #[arg(long,value_parser=parse_gender)]
+    gender: Option<Gender>,
+    /// 标准输出只返回 JSON
+    #[arg(long)]
+    json: bool,
+    /// 追加已保存的测量记录，按设备、时间和重量去重
+    #[arg(long, value_name = "PATH")]
+    csv: Option<PathBuf>,
+}
+fn parse_birth(s: &str) -> Result<Date, String> {
+    let date = Date::parse(s, time::macros::format_description!("[year]-[month]-[day]"))
+        .map_err(|_| "请填写有效日期 YYYY-MM-DD")?;
+    if date.year() < 1 || date > time::OffsetDateTime::now_utc().date() {
+        return Err("出生日期超出范围".into());
+    }
+    Ok(date)
+}
+fn parse_gender(s: &str) -> Result<Gender, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "male" | "m" | "男" => Ok(Gender::Male),
+        "female" | "f" | "女" => Ok(Gender::Female),
+        _ => Err("请使用 male 或 female".into()),
+    }
+}
+impl Args {
+    fn user(&self) -> UserProfile {
+        UserProfile {
+            height_cm: self.height,
+            birth_date: self.birth,
+            gender: self.gender,
+            ..Default::default()
+        }
+    }
+}
+
+async fn run_session(device: &mut BleDevice, args: &Args, report: &mut Report) -> Result<()> {
     timeout(Duration::from_secs(10), device.connect()).await??;
     let mut profile = GattProfile::default();
     for ch in device.characteristics().await? {
@@ -39,72 +105,104 @@ async fn run_session(device: &mut BleDevice, info_only: bool) -> Result<()> {
         descriptor.confirm_gatt(&profile),
         "GATT 特征与 Keep SE 不匹配"
     );
-    let mut session: Box<dyn openscale_protocol::GattScaleSession> = if info_only {
-        Box::new(se::info_session())
-    } else {
-        descriptor.create_session(Default::default())?
+    let id = device.id();
+    let user = args.user();
+    let mut session: Box<dyn openscale_protocol::GattScaleSession> = match args.command {
+        Command::Info => Box::new(se::info_session()),
+        Command::History => Box::new(se::history_session(user.clone())),
+        Command::Listen => descriptor.create_session(openscale_protocol::SessionContext {
+            user: user.clone(),
+            ..Default::default()
+        })?,
+        Command::Scan => unreachable!(),
     };
     let mut received = false;
-    let mut replies = 0;
-    if !info_only {
+    let print = !args.json;
+    if args.command == Command::Listen {
         eprintln!("已连接，监听实时重量 60 秒。");
     }
-    runner::run(device, session.as_mut(), |action| match action {
+    let complete = runner::run(device, session.as_mut(), |action| match action {
         A::EmitLiveWeight { weight_kg } => {
-            println!("实时 {weight_kg:.2} kg");
+            if print {
+                println!("实时 {weight_kg:.2} kg");
+            } else {
+                eprintln!("实时 {weight_kg:.2} kg");
+            }
             received = true;
         }
         A::EmitMeasurement(m) => {
-            println!("秤已保存 {:.2} kg", m.weight_kg);
+            report.record(&id, "final", &m, print);
             received = true;
         }
         A::EmitBattery { percent } => {
-            println!("电量 {percent}%");
-            replies += 1;
+            report.battery_percent = Some(percent);
+            if print {
+                println!("电量 {percent}%");
+            }
         }
         A::EmitDeviceTime { unix_secs } => {
-            println!("设备时间戳 {unix_secs}");
-            replies += 1;
+            report.device_time = Some(unix_secs);
+            if print {
+                println!("设备时间戳 {unix_secs}");
+            }
         }
         A::EmitDeviceInfo { fields } => {
-            println!("设备信息 {}", fields.join(" / "));
-            replies += 1;
+            if print {
+                println!("设备信息 {}", fields.join(" / "));
+            }
+            report.device_info = fields;
         }
-        A::EmitCachedMeasurement(m) => {
-            println!(
-                "历史记录 {:.2} kg  时间戳 {}",
-                m.weight_kg,
-                m.timestamp_unix_secs
-                    .map_or_else(|| "-".to_owned(), |t| t.to_string())
-            );
-            replies += 1;
+        A::EmitCachedMeasurement(mut m) if args.command != Command::Listen => {
+            if args.command == Command::Info {
+                m.composition = bia::keep_s3::calculate(&user, &m);
+            }
+            report.record(&id, "history", &m, print);
         }
         _ => {}
     })
     .await?;
-    if info_only {
-        ensure!(replies > 0, "设备未返回有效查询结果");
-    } else {
-        ensure!(received, "没有收到有效实时重量");
+    match args.command {
+        Command::History => {
+            ensure!(complete, "历史查询在收到完整回复前中断");
+            if print && report.measurements.is_empty() {
+                println!("秤内没有历史记录");
+            }
+        }
+        Command::Info => ensure!(
+            report.battery_percent.is_some()
+                || report.device_time.is_some()
+                || !report.device_info.is_empty()
+                || !report.measurements.is_empty(),
+            "设备未返回有效查询结果"
+        ),
+        Command::Listen => ensure!(received, "没有收到有效实时重量"),
+        Command::Scan => unreachable!(),
     }
     Ok(())
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let mut args = std::env::args().skip(1);
-    let command = args.next().unwrap_or_else(|| "scan".into());
-    let target = args.next();
-    if matches!(command.as_str(), "-h" | "--help") {
-        println!(
-            "openscale-cli [scan|info|listen] [设备名或 ID]\nscan 读取广播记录，info 查询设备和最近记录，listen 连接并监听实时重量。"
-        );
-        return Ok(());
+    let args = Args::parse();
+    let mut report = Report::default();
+    let result = run(&args, &mut report).await;
+    // A teardown error must not discard a measurement already emitted.
+    if result.is_ok() || !report.measurements.is_empty() {
+        if args.json {
+            println!("{}", serde_json::to_string(&report)?);
+        }
+        if let Some(path) = &args.csv {
+            let n = report
+                .archive(path)
+                .with_context(|| format!("保存 CSV 失败 {}", path.display()))?;
+            eprintln!("新增 {n} 条记录");
+        }
     }
-    ensure!(
-        matches!(command.as_str(), "scan" | "info" | "listen") && args.next().is_none(),
-        "用法：openscale-cli [scan|info|listen] [设备名或 ID]"
-    );
+    result
+}
+async fn run(args: &Args, report: &mut Report) -> Result<()> {
+    let command = args.command;
+    let target = &args.target;
     eprintln!("正在扫描 Keep SE…");
     let mut matches = Vec::new();
     let mut found_sample = false;
@@ -122,23 +220,22 @@ async fn main() -> Result<()> {
         {
             continue;
         }
-        println!("{} ({})", d.name.as_deref().unwrap_or("Keep SE"), d.id);
-        if let Some(sample) = se::advertised_sample(&device) {
+        eprintln!("{} ({})", d.name.as_deref().unwrap_or("Keep SE"), d.id);
+        if command == Command::Scan
+            && let Some(record) = se::advertised_record(&device)
+        {
             found_sample = true;
-            println!(
-                "广播记录 {:.2} kg  设备时间戳 {}",
-                sample.weight_kg, sample.device_time
-            );
-        } else {
-            eprintln!(
-                "广播未找到有效重量。厂商标识 {:?}",
-                d.manufacturer_data.keys()
+            report.record(
+                &d.id,
+                "advertisement",
+                &record.measurement(&args.user()),
+                !args.json,
             );
         }
         matches.push(d);
     }
     if matches.is_empty()
-        && command != "scan"
+        && command != Command::Scan
         && let Some(name) = target
         && ModelRegistry::detect(&DeviceInfo {
             name: Some(name.clone()),
@@ -153,21 +250,105 @@ async fn main() -> Result<()> {
             Duration::from_secs(60),
         )
         .await?;
-        return run_connected(device, command == "info").await;
+        return run_connected(device, args, report).await;
     }
     ensure!(!matches.is_empty(), "未发现 Keep SE，请检查距离和手机连接");
-    if command == "scan" {
+    if command == Command::Scan {
         ensure!(found_sample, "未读到有效广播记录");
         return Ok(());
     }
     ensure!(matches.len() == 1, "附近有多台秤，请指定设备 ID");
-    run_connected(matches.remove(0).into_device(), command == "info").await
+    run_connected(matches.remove(0).into_device(), args, report).await
 }
 
-async fn run_connected(mut device: BleDevice, info_only: bool) -> Result<()> {
-    let result = run_session(&mut device, info_only).await;
+async fn run_connected(mut device: BleDevice, args: &Args, report: &mut Report) -> Result<()> {
+    let result = run_session(&mut device, args, report).await;
     let cleanup = timeout(Duration::from_secs(5), device.disconnect()).await;
     result?;
     cleanup??;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn args_reject_invalid_or_future_profiles() {
+        assert!(Args::try_parse_from(["scale", "history", "--birth", "2001-02-29"]).is_err());
+        assert!(Args::try_parse_from(["scale", "--birth", "2999-02-28"]).is_err());
+        assert!(Args::try_parse_from(["scale", "--height", "89"]).is_err());
+        assert!(Args::try_parse_from(["scale", "--gender", "x"]).is_err());
+        let args = Args::try_parse_from(["scale"]).unwrap();
+        assert_eq!(args.command, Command::Scan);
+        assert_eq!(args.user(), UserProfile::default());
+    }
+
+    #[test]
+    fn local_history_estimates_and_exports_json_and_idempotent_csv() -> Result<()> {
+        let args = Args::try_parse_from([
+            "scale",
+            "history",
+            "Keep_SE_01",
+            "--height",
+            "168",
+            "--birth",
+            "1997-05-20",
+            "--gender",
+            "male",
+            "--json",
+        ])?;
+        let mut session = se::history_session(args.user());
+        use openscale_protocol::{GattScaleSession, ProtocolInput as I, uuid16};
+        session.handle(I::Connected { now_unix_secs: 0 });
+        let a = session.handle(I::Notification {
+            service: uuid16(255),
+            characteristic: uuid16(0xff01),
+            data: vec![
+                2, 83, 32, 0, 12, 128, 0x65, 0, 0, 1, 0x42, 0x7c, 0x5e, 0x25, 0x5a, 0x26, 0x27,
+                0xda,
+            ],
+        });
+        let A::EmitCachedMeasurement(m) = &a[1] else {
+            panic!("missing measurement")
+        };
+        let mut report = Report::default();
+        report.record("test,device", "history", m, false);
+        let json: serde_json::Value = serde_json::from_str(&serde_json::to_string(&report)?)?;
+        let row = &json["measurements"][0];
+        assert_eq!(row["body_fat_percent"], 29.5);
+        assert_eq!(row["impedance_100_khz_ohm"], 478.0);
+        assert_eq!(row["muscle_kg"], 57.0);
+        assert!(row["heart_rate_bpm"].is_null());
+
+        let path = std::env::temp_dir().join(format!(
+            "openscale-{}-{}.csv",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        assert_eq!(report.archive(&path)?, 1);
+        assert_eq!(report.archive(&path)?, 0);
+        let mut other = m.clone();
+        other.timestamp_unix_secs = Some(0x65000002);
+        other.composition = None;
+        report.record("test,device", "history", &other, false);
+        assert_eq!(report.archive(&path)?, 1);
+        let mut csv = csv::Reader::from_path(&path)?;
+        let col = csv
+            .headers()?
+            .iter()
+            .position(|c| c == "body_fat_percent")
+            .unwrap();
+        let rows = csv.records().collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(&rows[0][0], "test,device");
+        assert_eq!(&rows[0][col], "29.5");
+        assert_eq!(&rows[1][col], "");
+        std::fs::write(&path, "unrelated,data\n")?;
+        assert!(report.archive(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path)?, "unrelated,data\n");
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
 }
