@@ -44,15 +44,17 @@ pub const DESCRIPTOR: ModelDescriptor = ModelDescriptor {
         optional_services: &[SERVICE, BATTERY_SERVICE],
     },
     detect,
-    confirm: |p| {
-        p.services.get(&SERVICE).is_some_and(|chars| {
-            chars.iter().any(|ch| ch.uuid == NOTIFY && ch.notify)
-                && chars
-                    .iter()
-                    .any(|ch| ch.uuid == uuid16(0xff02) && ch.write_without_response)
-        })
+    driver: crate::registry::Driver::Gatt {
+        confirm: |p| {
+            p.services.get(&SERVICE).is_some_and(|chars| {
+                chars.iter().any(|ch| ch.uuid == NOTIFY && ch.notify)
+                    && chars
+                        .iter()
+                        .any(|ch| ch.uuid == uuid16(0xff02) && ch.write_without_response)
+            })
+        },
+        factory: |ctx| Ok(Box::new(Session::new(ctx.user, Mode::Listen))),
     },
-    factory: |ctx| Ok(Box::new(Session::new(ctx.user, Mode::Listen))),
 };
 
 #[derive(Debug, Copy, Clone, PartialEq)]

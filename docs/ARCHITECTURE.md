@@ -14,7 +14,7 @@
 ### Target Positioning
 * **Keep S3 (Reference Implementation & Test Baseline)**: Capture-verified protocol and offline BIA routine ported from `openScale`, used to validate the Sans-I/O state machine, codec, and BIA abstractions against real test vectors.
 * **Keep SE** uses a dedicated session for the SE25 device. It shares Keep framing, the impedance decoder and the offline BHKeep model with S3.
-* All vendor-specific details (handshake steps, tokens, timers, proprietary encodings) remain strictly encapsulated inside their respective `models::<vendor>` modules.
+* All vendor-specific details (handshake steps, tokens, timers, proprietary encodings) remain strictly encapsulated in `models`.
 
 ### Non-Goals
 * **No Bluetooth transport implementation**: `openscale-protocol` never scans, connects, or sends BLE packets itself. Transport concerns belong to external crates (such as `blekit`).
@@ -42,7 +42,7 @@ flowchart TD
 * **`openscale-protocol` (Library)**:
   * Transport-independent device detection, optional post-connect confirmation, and session factory (`ModelRegistry` / `ModelDescriptor`).
   * Pure wire codecs (frame encode/decode, checksums, unit scaling).
-  * Per-model GATT protocol state machines (`GattScaleSession`) and future broadcast decoders (`BroadcastDecoder`).
+  * Per-model GATT protocol state machines (`GattScaleSession`) and broadcast decoders (`BroadcastDecoder`).
   * Standalone offline body-composition (BIA) calculators operating on raw `Measurement` + `UserProfile`.
 * **`openscale-cli` (Binary)**:
   * A lightweight reference client in the same workspace bridging `openscale-protocol` with `blekit` (CLI details evolve independently and are not constrained by this document).
@@ -89,13 +89,14 @@ flowchart TD
     ModelDescriptor::filter_spec() -> [host discovery filter & Web Bluetooth optional_services]
     DeviceInfo -> ModelRegistry::detect() -> Vec<ModelMatch>
                -> ModelRegistry::get(model_id) -> &ModelDescriptor
-               -> [optional post-connect GATT confirmation]
-               -> descriptor.create_session(context) -> Result<Box<dyn GattScaleSession>, ProtocolError>
+               -> Gatt: confirm_gatt(profile) -> create_session(context)
+               -> Broadcast: create_decoder() -> decode(advertisement)
     ```
   * **Discovery hints (`filter_spec`)**: Each `ModelDescriptor` exposes `filter_spec()` (name/prefix hints, advertised services, and required GATT service UUIDs for Web Bluetooth `optionalServices`) so hosts can construct discovery filters without hard-coding vendor UUIDs.
   * **Optional stage-2 GATT confirmation & ambiguity preservation**: After connecting, a host may pass discovered service/characteristic UUIDs (`GattProfile`) to `descriptor.confirm_gatt(&profile)`. Note that `confirm_gatt()` only proves GATT structural compatibility—not application-protocol compatibility. If multiple candidates still pass confirmation (e.g., models sharing `0x00FF / 0xFF01 / 0xFF02`), the ambiguity is preserved and hosts must **not** auto-select the first candidate to issue stateful writes; explicit user selection is required.
   * **Safety policy for `Heuristic` matches**: Models that write user profiles or stateful commands during handshake must **not** be auto-started from a `Heuristic` match alone without either passing unambiguous confirmation or receiving explicit user confirmation.
-  * **Link-mode separation**: GATT sessions (`GattScaleSession`) remain separate from broadcast-only decoders (`BroadcastDecoder`, planned for v0.2).
+  * **Link-mode separation**: GATT sessions (`GattScaleSession`) remain separate from broadcast-only decoders (`BroadcastDecoder`). Calling the wrong factory returns `UnsupportedModel`. A decoder processes fresh advertisements from one physical device until it emits a single final measurement. It can emit provisional weights earlier. Create a fresh decoder for each weigh-in. Sinocare and IFIT require nine matching nonzero readings, so hosts must exclude cache replays and duplicate callbacks from the same packet.
+  * **Broadcast identification**: PICOOC uses an exact name and a checksummed manufacturer record. QN requires the AABB header under company ID FFFF. Yunmai X uses a signature and XOR checksum, with service 1320 as a discovery hint. The host must isolate transmitters because `DeviceInfo` has no address field. Xiaomi requires a recognized name plus service data (181D, 10 bytes or 181B, 13 bytes). The experimental decoders accept kg and lb, omit local-clock timestamps without a timezone, and perform no GATT synchronization.
 
 ### ADR-4: Layered Measurement Model, Decoupled BIA & Protocol Reuse Granularity
 * **Context**: Scales report diverse telemetry (weight only, single-frequency impedance, multi-frequency impedance with phase angles, heart rate, or scale-computed body fat), and models within the same brand family (such as Keep SE and Keep S3) often share wire framing or BIA formulas while differing in handshake steps or payload fields.
@@ -266,6 +267,7 @@ openscale-protocol-rs/
     │   └── src/
     │       ├── lib.rs                  # Public exports
     │       ├── types.rs                # UserProfile, Measurement, BioimpedanceReading, BodyComposition, uuid16
+    │       ├── broadcast.rs            # One decoder per physical device and weigh-in
     │       ├── registry.rs             # DeviceInfo, GattProfile, ModelMatch, ModelDescriptor, ModelRegistry
     │       ├── protocol.rs             # ProtocolInput, ProtocolAction, OperationError, ProtocolError, GattScaleSession
     │       ├── bia/
@@ -273,6 +275,7 @@ openscale-protocol-rs/
     │       │   └── keep_s3.rs          # Offline Keep S3 dual-frequency BIA model
     │       └── models/                 # Organized by protocol family as shared codecs emerge
     │           ├── mod.rs
+    │           ├── advertising.rs      # Broadcast frame parsers and descriptors
     │           └── keep/               # Keep family
     │               ├── mod.rs
     │               ├── codec.rs        # Wire framing, opcodes, impedance/phase decoders

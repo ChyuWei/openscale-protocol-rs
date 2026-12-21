@@ -1,7 +1,10 @@
 [package]
 name = "openscale-protocol"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
+documentation = "https://docs.rs/openscale-protocol"
+keywords = ["ble", "bluetooth", "scale", "weight", "protocol"]
+categories = ["hardware-support", "parser-implementations"]
 description = "Synchronous BLE scale codecs, protocol sessions and offline body composition models"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/ChyuWei/openscale-protocol-rs"

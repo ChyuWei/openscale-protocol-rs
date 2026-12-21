@@ -31,13 +31,15 @@ pub const DESCRIPTOR: ModelDescriptor = ModelDescriptor {
             .eq_ignore_ascii_case("Keep_S3")
             .then_some(MatchConfidence::Exact)
     },
-    confirm: |profile| {
-        profile.services.get(&SERVICE).is_some_and(|chars| {
-            chars.iter().any(|ch| ch.uuid == NOTIFY && ch.notify)
-                && chars.iter().any(|ch| ch.uuid == WRITE && ch.write)
-        })
+    driver: crate::registry::Driver::Gatt {
+        confirm: |profile| {
+            profile.services.get(&SERVICE).is_some_and(|chars| {
+                chars.iter().any(|ch| ch.uuid == NOTIFY && ch.notify)
+                    && chars.iter().any(|ch| ch.uuid == WRITE && ch.write)
+            })
+        },
+        factory: |context| Ok(Box::new(KeepS3Session::new(context)?)),
     },
-    factory: |context| Ok(Box::new(KeepS3Session::new(context)?)),
 };
 
 const SET_TIME: u8 = 0x01;

@@ -13,17 +13,21 @@
 //! assert!(candidates.iter().any(|model| model.model_id == se::ID));
 //! ```
 //!
+//! For [`LinkMode::Broadcast`], create one [`BroadcastDecoder`] per device and
+//! weighing session with [`ModelDescriptor::create_decoder`].
 //! For GATT devices, verify the discovered characteristics with
 //! [`ModelDescriptor::confirm_gatt`] before starting a [`GattScaleSession`].
 
 #![warn(missing_debug_implementations)]
 
 pub mod bia;
+mod broadcast;
 pub mod models;
 mod protocol;
 mod registry;
 mod types;
 
+pub use broadcast::BroadcastDecoder;
 pub use protocol::*;
 pub use registry::*;
 pub use time::{Date, Month};

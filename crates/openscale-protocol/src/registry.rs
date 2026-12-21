@@ -1,6 +1,10 @@
 use crate::{
-    GattScaleSession, ProtocolError, SessionContext, Uuid,
-    models::keep::{s3, se},
+    BroadcastDecoder, GattScaleSession, ProtocolError, SessionContext, Uuid,
+    broadcast::Parser,
+    models::{
+        advertising,
+        keep::{s3, se},
+    },
 };
 use std::collections::BTreeMap;
 
@@ -57,6 +61,14 @@ pub struct DeviceFilterSpec {
 }
 
 type Factory = fn(SessionContext) -> Result<Box<dyn GattScaleSession>, ProtocolError>;
+pub(crate) enum Driver {
+    Gatt {
+        confirm: fn(&GattProfile) -> bool,
+        factory: Factory,
+    },
+    Broadcast(Parser),
+}
+
 pub struct ModelDescriptor {
     pub model_id: &'static str,
     pub display_name: &'static str,
@@ -64,8 +76,7 @@ pub struct ModelDescriptor {
     pub required_profile_fields: &'static [&'static str],
     pub(crate) filter: DeviceFilterSpec,
     pub(crate) detect: fn(&DeviceInfo) -> Option<MatchConfidence>,
-    pub(crate) confirm: fn(&GattProfile) -> bool,
-    pub(crate) factory: Factory,
+    pub(crate) driver: Driver,
 }
 
 impl std::fmt::Debug for ModelDescriptor {
@@ -84,13 +95,24 @@ impl ModelDescriptor {
     }
     /// Checks GATT structure only. Never resolves an ambiguous model selection.
     pub fn confirm_gatt(&self, profile: &GattProfile) -> bool {
-        (self.confirm)(profile)
+        matches!(self.driver,Driver::Gatt{confirm,..} if confirm(profile))
+    }
+
+    /// Start a single broadcast weigh-in. GATT models return [`ProtocolError::UnsupportedModel`].
+    pub fn create_decoder(&self) -> Result<BroadcastDecoder, ProtocolError> {
+        match self.driver {
+            Driver::Broadcast(parse) => Ok(BroadcastDecoder::new(parse)),
+            Driver::Gatt { .. } => Err(ProtocolError::UnsupportedModel),
+        }
     }
     pub fn create_session(
         &self,
         context: SessionContext,
     ) -> Result<Box<dyn GattScaleSession>, ProtocolError> {
-        (self.factory)(context)
+        match self.driver {
+            Driver::Gatt { factory, .. } => factory(context),
+            Driver::Broadcast(_) => Err(ProtocolError::UnsupportedModel),
+        }
     }
 }
 
@@ -98,8 +120,18 @@ impl ModelDescriptor {
 pub struct ModelRegistry;
 impl ModelRegistry {
     pub fn models() -> &'static [ModelDescriptor] {
-        static MODELS: [ModelDescriptor; 2] = [s3::DESCRIPTOR, se::DESCRIPTOR];
-        &MODELS
+        static MODELS: &[ModelDescriptor] = &[
+            s3::DESCRIPTOR,
+            se::DESCRIPTOR,
+            advertising::PICOOC,
+            advertising::YUNMAI,
+            advertising::QN,
+            advertising::SINOCARE,
+            advertising::IFIT,
+            advertising::MI_V1,
+            advertising::MI_V2,
+        ];
+        MODELS
     }
     pub fn get(id: &str) -> Option<&'static ModelDescriptor> {
         Self::models().iter().find(|m| m.model_id == id)

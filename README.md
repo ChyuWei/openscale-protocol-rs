@@ -1,63 +1,51 @@
 # openscale-protocol-rs
 
-Pure, synchronous, Sans-I/O Rust implementations of BLE smart-scale protocols and offline body-composition models derived from [openScale](https://github.com/oliexdev/openScale).
+Rust smart-scale protocols and offline body composition estimates, with drivers and tests ported from [openScale for Android](https://github.com/oliexdev/openScale/tree/916103526ad98767a1286750ba850b64f0aa8381).
 
-See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for the workspace layout, device detection, measurement model, Sans-I/O protocol contracts, and architecture decisions.
+## Supported scales
 
-## Workspace Crates
+| Scale | Connection | Supported features | Offline verification | Hardware tested here |
+| --- | --- | --- | --- | --- |
+| Keep SE (SE25) | BLE advertisements + GATT | Latest record, live weight, history, battery, device info, dual-frequency impedance, local estimates | Frame and session tests | Partial¹ |
+| Keep S3 | GATT | Handshake, weight, dual-frequency impedance, local estimates | Upstream captures and BIA vectors | No |
+| PICOOC Mini Lite (PICOOC-L) | Broadcast | Weight, final status, impedance | Three upstream captures | No |
+| Yunmai X (including M1827CH) | Broadcast | Weight, final status, impedance | Captured Chinese frame and synthetic international frames | No |
+| QN AABB / FITINDEX FT-26R | Broadcast | Weight, model-specific stability flags | FT-26R captures and generic flag tests | No |
+| Sinocare CW286 | Broadcast | Weight after nine matching frames | Upstream CW286 sample | No |
+| IFIT | Broadcast | Weight after nine matching frames | Upstream weigh-in sequence | No |
+| Xiaomi Mi Scale V1 format | Broadcast | Weight (kg/lb), stable and removed flags | Synthetic frames, experimental | No |
+| Xiaomi Mi Scale V2 format | Broadcast | Weight (kg/lb), stable and removed flags, impedance | Synthetic frames, experimental | No |
 
-* `crates/openscale-protocol` — Pure Sans-I/O device detection, protocol codecs, state machines, and offline BIA calculators (zero BLE / async / OS I/O dependencies).
-* `crates/openscale-cli` — Command-line runner bridging `openscale-protocol` with `blekit`.
+¹ Keep SE hardware checks cover discovery, connection, service enumeration, clock, unit setting, battery, device info and one stored record. Multi-record history, stable completion and nonzero impedance have offline coverage only.
 
-## Protocol library
+The table covers the **protocol library**. The bundled CLI targets Keep SE. Impedance means a raw reading. Only the Keep drivers include local body composition estimates.
+
+## Using the library
+
+`openscale-protocol` performs no Bluetooth or OS I/O. Supply advertisements through `DeviceInfo` and use `ModelRegistry::detect` to find candidates. For a selected broadcast model, keep one decoder per physical scale and weigh-in.
 
 ```rust
-use openscale_protocol::*;
+use openscale_protocol::{DeviceInfo, ModelRegistry, ProtocolAction};
 
-let info = DeviceInfo { name: Some("Keep_S3".into()), ..Default::default() };
-let candidates = ModelRegistry::detect(&info);
-assert_eq!(candidates.len(), 1);
-let model = ModelRegistry::get(candidates[0].model_id).unwrap();
-assert_eq!(model.required_profile_fields, &["height_cm", "birth_date"]);
+let model = ModelRegistry::get("picooc.mini_lite").unwrap();
+let mut decoder = model.create_decoder().unwrap();
+let packet = DeviceInfo {
+    name: Some("PICOOC-L".into()),
+    manufacturer_data: [(1, vec![0, 0, 0, 0xd0, 0x39, 0x1f, 6, 0x5e,
+                                  0x13, 0x38, 0x87, 4, 0, 0x9c])].into(),
+    ..Default::default()
+};
+if let Some(ProtocolAction::EmitMeasurement(m)) = decoder.decode(&packet) {
+    assert_eq!(m.weight_kg, 81.5);
+}
 ```
 
-For S3, use `confirm_gatt` to check FF01 notification and FF02 write-with-response support
-under service 00FF. GATT structure alone does not identify the application protocol.
-Keep SE25 uses FF02 without response. Its separate `keep.se` session handles
-live events and offline records. See [the SE25 protocol notes](docs/ARCHITECTURE.md#keep-se25-modelskeepse)
-for the record layout and hardware validation status.
+Feed each fresh advertisement once. Replaying cached packets on RSSI changes can falsely satisfy the nine-frame rule. Xiaomi detection requires a matching advertised name and service data. The frame format determines the variant.
 
-Create a fresh session per connection with `model.create_session(context)`.
-Supply height and date of birth for the S3 profile. Provide 12 random bytes on
-first use. Cache emitted key-value pairs per model, device and user when possible.
-If storage is unavailable or fails, continue the batch without reporting an
-operation failure. A new session without a cached token needs fresh entropy.
-The S3 profile history uses the connection timestamp as an approximation when
-the scale has no clock on live records. Live measurements leave their timestamp
-unset for the host. Supply gender for optional local BIA estimates. Explicit age
-takes priority over age derived at the UTC measurement date. Athlete mode is opt-in.
+For GATT models, check `confirm_gatt` and create a session with `create_session`. See the [architecture guide](https://github.com/ChyuWei/openscale-protocol-rs/blob/main/docs/ARCHITECTURE.md) for profile requirements, session handling and Keep SE validation notes.
 
-Feed `ProtocolInput::Connected`, notifications, timer expirations, operation errors
-and finally `Disconnected` through `handle`. Handshake steps time out after 5 s.
-A final weight waits 2 s for a dual-band record. The session publishes once,
-then sends two STOPs and schedules disconnect after 6 s. A passive disconnect
-flushes a pending result without further writes.
-
-Run `cargo test --locked` for offline protocol and BIA vectors. No radio required.
-The reference port and tests derive from [openScale at 9161035](https://github.com/oliexdev/openScale/tree/916103526ad98767a1286750ba850b64f0aa8381)
-(`KeepS3Handler.kt`, `KeepS3BodyComposition.kt` and their tests), copyright
-2026 openScale contributors.
+Run `cargo test --locked -p openscale-protocol` for the offline suite.
 
 ## License
 
-`GPL-3.0-or-later` (derived from `openScale`).
-
-## Roadmap
-
-* **v0.1**
-  * [x] Core Sans-I/O contracts (`DeviceInfo`, `ModelRegistry`, `ProtocolInput`/`ProtocolAction`, `Measurement`, `UserProfile`)
-  * [x] Reference driver: Keep S3 wire codec, session state machine, and standalone offline BIA calculator (verified against openScale test vectors)
-  * [x] Keep SE25 driver for advertisements, offline records, live weighing and dual-frequency impedance
-* **v0.2**
-  * [ ] `BroadcastDecoder` interface for broadcast-only scales (e.g., Xiaomi Mi Scale)
-  * [ ] Additional scale models ported from `openScale`
+[GPL-3.0-or-later](LICENSE)
