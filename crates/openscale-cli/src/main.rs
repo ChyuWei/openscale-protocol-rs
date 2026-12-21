@@ -1,7 +1,7 @@
 mod output;
 mod runner;
 use anyhow::{Context, Result, ensure};
-use blekit::{BleDevice, BleScanner, DeviceFilter, ScannedDevice};
+use blekit::{BleDevice, BleError, BleScanner, DeviceFilter, ScannedDevice};
 use clap::{Parser, ValueEnum};
 use openscale_protocol::{Date, Gender, UserProfile, bia};
 use openscale_protocol::{
@@ -84,7 +84,9 @@ impl Args {
 }
 
 async fn run_session(device: &mut BleDevice, args: &Args, report: &mut Report) -> Result<()> {
-    timeout(Duration::from_secs(10), device.connect()).await??;
+    if let Some(name) = device.name().filter(|name| !name.is_empty()) {
+        ensure!(is_se_name(&name), "目标设备名称与 Keep SE 不匹配");
+    }
     let mut profile = GattProfile::default();
     for ch in device.characteristics().await? {
         profile
@@ -200,49 +202,84 @@ async fn main() -> Result<()> {
     }
     result
 }
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn is_se(device: &DeviceInfo) -> bool {
+    ModelRegistry::detect(device)
+        .iter()
+        .any(|m| m.model_id == se::ID)
+}
+
+fn is_se_name(name: &str) -> bool {
+    is_se(&DeviceInfo {
+        name: Some(name.into()),
+        ..Default::default()
+    })
+}
+
+fn direct_id(args: &Args) -> Option<&str> {
+    args.target
+        .as_deref()
+        .filter(|s| args.command != Command::Scan && !is_se_name(s))
+}
+
+fn remember(latest: &mut Option<se::Record>, record: se::Record) {
+    if latest
+        .as_ref()
+        .is_none_or(|old| old.sample.device_time <= record.sample.device_time)
+    {
+        *latest = Some(record);
+    }
+}
+
 async fn run(args: &Args, report: &mut Report) -> Result<()> {
-    let command = args.command;
-    let target = &args.target;
+    let target = args.target.as_deref();
+    if let Some(id) = direct_id(args) {
+        eprintln!("正在按 ID 直连 Keep SE…");
+        match BleDevice::connect_by_id(id, CONNECT_TIMEOUT).await {
+            Ok(device) => return run_connected(device, args, report).await,
+            Err(e @ (BleError::DeviceNotFound | BleError::Timeout | BleError::NotConnected)) => {
+                eprintln!("直连失败（{e}），改为扫描同一 ID…");
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+
     eprintln!("正在扫描 Keep SE…");
-    let mut matches = Vec::new();
-    let mut found_sample = false;
-    for d in BleScanner::scan(DeviceFilter::new(), Duration::from_secs(5)).await? {
-        if target
-            .as_ref()
-            .is_some_and(|t| d.id != *t && d.name.as_ref() != Some(t))
-        {
+    let mut matches = std::collections::BTreeMap::new();
+    let mut stream = BleScanner::advertisements(DeviceFilter::new()).await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while let Ok(Some(item)) = tokio::time::timeout_at(deadline, stream.next()).await {
+        let d = item?;
+        if target.is_some_and(|t| !d.id.eq_ignore_ascii_case(t) && d.name.as_deref() != Some(t)) {
             continue;
         }
         let device = info(&d);
-        if !ModelRegistry::detect(&device)
-            .iter()
-            .any(|m| m.model_id == se::ID)
-        {
+        if !is_se(&device) {
             continue;
         }
-        eprintln!("{} ({})", d.name.as_deref().unwrap_or("Keep SE"), d.id);
-        if command == Command::Scan
+        let id = d.id.clone();
+        let entry = matches.entry(id.clone()).or_insert_with(|| {
+            eprintln!("{} ({id})", d.name.as_deref().unwrap_or("Keep SE"));
+            (d, None)
+        });
+        if args.command == Command::Scan
             && let Some(record) = se::advertised_record(&device)
         {
-            found_sample = true;
-            report.record(
-                &d.id,
-                "advertisement",
-                &record.measurement(&args.user()),
-                !args.json,
-            );
+            remember(&mut entry.1, record);
+            if target.is_some_and(|t| id.eq_ignore_ascii_case(t)) {
+                break;
+            }
+        } else if direct_id(args).is_some() {
+            break;
         }
-        matches.push(d);
+    }
+    if let Err(err) = stream.stop().await {
+        eprintln!("停扫失败（{err}），保留已收到的结果");
     }
     if matches.is_empty()
-        && command != Command::Scan
-        && let Some(name) = target
-        && ModelRegistry::detect(&DeviceInfo {
-            name: Some(name.clone()),
-            ..Default::default()
-        })
-        .iter()
-        .any(|m| m.model_id == se::ID)
+        && args.command != Command::Scan
+        && let Some(name) = target.filter(|n| is_se_name(n))
     {
         eprintln!("尚未收到 {name} 的广播，继续等待最多 60 秒…");
         let device = BleDevice::request_with_timeout(
@@ -250,15 +287,38 @@ async fn run(args: &Args, report: &mut Report) -> Result<()> {
             Duration::from_secs(60),
         )
         .await?;
-        return run_connected(device, args, report).await;
+        return connect_scanned(device, args, report).await;
     }
     ensure!(!matches.is_empty(), "未发现 Keep SE，请检查距离和手机连接");
-    if command == Command::Scan {
-        ensure!(found_sample, "未读到有效广播记录");
+    if args.command == Command::Scan {
+        for (id, (_, record)) in matches {
+            if let Some(record) = record {
+                report.record(
+                    &id,
+                    "advertisement",
+                    &record.measurement(&args.user()),
+                    !args.json,
+                );
+            }
+        }
+        ensure!(!report.measurements.is_empty(), "未读到有效广播记录");
         return Ok(());
     }
     ensure!(matches.len() == 1, "附近有多台秤，请指定设备 ID");
-    run_connected(matches.remove(0).into_device(), args, report).await
+    let (device, _) = matches.into_values().next().context("未发现 Keep SE")?;
+    connect_scanned(device.into_device(), args, report).await
+}
+
+async fn connect_scanned(mut device: BleDevice, args: &Args, report: &mut Report) -> Result<()> {
+    if let Err(err) = timeout(CONNECT_TIMEOUT, device.connect())
+        .await
+        .map_err(|_| BleError::Timeout)
+        .and_then(|result| result)
+    {
+        let _ = timeout(Duration::from_secs(5), device.disconnect()).await;
+        return Err(err.into());
+    }
+    run_connected(device, args, report).await
 }
 
 async fn run_connected(mut device: BleDevice, args: &Args, report: &mut Report) -> Result<()> {
@@ -272,6 +332,35 @@ async fn run_connected(mut device: BleDevice, args: &Args, report: &mut Report) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn direct_connection_only_for_gatt_with_id() {
+        let id = "00000000-0000-0000-0000-000000000001";
+        for command in ["history", "info", "listen"] {
+            let args = Args::try_parse_from(["scale", command, id]).unwrap();
+            assert_eq!(direct_id(&args), Some(id));
+            let args = Args::try_parse_from(["scale", command, "Keep_SE_01"]).unwrap();
+            assert_eq!(direct_id(&args), None);
+            let args = Args::try_parse_from(["scale", command]).unwrap();
+            assert_eq!(direct_id(&args), None);
+        }
+        assert_eq!(
+            direct_id(&Args::try_parse_from(["scale", "scan", id]).unwrap()),
+            None
+        );
+    }
+
+    #[test]
+    fn repeated_advertisements_keep_latest_record() {
+        let mut latest = None;
+        for time in [2, 2, 1, 3, 1] {
+            remember(
+                &mut latest,
+                se::Record::parse(&[0, 0, 0, time, 1, 2, 0, 0, 0, 0, 0, 0]).unwrap(),
+            );
+        }
+        assert_eq!(latest.unwrap().sample.device_time, 3);
+    }
+
     #[test]
     fn args_reject_invalid_or_future_profiles() {
         assert!(Args::try_parse_from(["scale", "history", "--birth", "2001-02-29"]).is_err());

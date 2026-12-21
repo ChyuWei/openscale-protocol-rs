@@ -11,6 +11,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 
 fn operation_error(error: BleError) -> OperationError {
     match error {
+        BleError::Timeout => OperationError::Timeout,
         BleError::NotConnected => OperationError::NotConnected,
         BleError::DeviceNotFound | BleError::CharacteristicNotFound { .. } => {
             OperationError::NotFound
@@ -178,6 +179,14 @@ async fn drive(
 mod tests {
     use super::*;
     use openscale_protocol::{Measurement, ProtocolError, uuid16};
+
+    #[test]
+    fn backend_timeout_reaches_session() {
+        assert!(matches!(
+            operation_error(BleError::Timeout),
+            OperationError::Timeout
+        ));
+    }
 
     #[derive(Default)]
     struct Fake {
