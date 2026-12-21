@@ -7,7 +7,7 @@ See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for the workspace layout, dev
 ## Workspace Crates
 
 * `crates/openscale-protocol` — Pure Sans-I/O device detection, protocol codecs, state machines, and offline BIA calculators (zero BLE / async / OS I/O dependencies).
-* `crates/openscale-cli` — Planned command-line runner bridging `openscale-protocol` with `blekit`.
+* `crates/openscale-cli` — Command-line runner bridging `openscale-protocol` with `blekit`.
 
 ## Protocol library
 

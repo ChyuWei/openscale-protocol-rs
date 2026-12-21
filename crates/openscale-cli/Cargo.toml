@@ -1,0 +1,12 @@
+[package]
+name = "openscale-cli"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+openscale-protocol = { path = "../openscale-protocol" }
+blekit = { path = "../../../blekit" }
+anyhow = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
