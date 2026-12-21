@@ -1,0 +1,12 @@
+[package]
+name = "openscale-protocol"
+version = "0.1.0"
+edition = "2024"
+description = "Synchronous BLE scale codecs, protocol sessions and offline body composition models"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/ChyuWei/openscale-protocol-rs"
+readme = "../../README.md"
+
+[dependencies]
+uuid = { version = "1", default-features = false }
+time = { version = "0.3", default-features = false }
