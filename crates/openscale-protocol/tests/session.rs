@@ -20,6 +20,21 @@ fn ctx() -> SessionContext {
         ..Default::default()
     }
 }
+
+#[test]
+fn debug_omits_token_profile_and_entropy() {
+    let mut context = ctx();
+    context.random_bytes = vec![123; 12];
+    let token = codec::Token::parse(ID).unwrap();
+    assert_eq!(format!("{token:?}"), "Token { .. }");
+    assert_eq!(
+        format!("{context:?}"),
+        "SessionContext { persisted_entries: 1, .. }"
+    );
+    let session = KeepS3Session::new(context).unwrap();
+    assert_eq!(format!("{session:?}"), "KeepS3Session { state: Idle, .. }");
+}
+
 fn input(data: impl Into<Vec<u8>>) -> I {
     I::Notification {
         service: SERVICE,

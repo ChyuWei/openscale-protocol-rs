@@ -55,7 +55,7 @@ fn init_timer(step: usize) -> TimerId {
     TimerId(10 + step as u32)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
     Idle,
     Init(usize),
@@ -73,6 +73,14 @@ pub struct KeepS3Session {
     connected_at: u32,
     pending: Option<Event>,
     latest_impedance: u16,
+}
+
+impl std::fmt::Debug for KeepS3Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeepS3Session")
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
 }
 
 fn write(data: Vec<u8>) -> Action {

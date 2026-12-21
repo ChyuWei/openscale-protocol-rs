@@ -82,6 +82,13 @@ pub fn parse_final_record(frame: &[u8]) -> Option<FinalRecord> {
 
 /// Lower-case hexadecimal identifier repeated twice in profile and control frames.
 pub struct Token([u8; 24]);
+
+impl std::fmt::Debug for Token {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Token").finish_non_exhaustive()
+    }
+}
+
 impl Token {
     pub fn parse(s: &str) -> Option<Self> {
         let mut bytes: [u8; 24] = s.as_bytes().try_into().ok()?;
