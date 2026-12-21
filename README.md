@@ -42,6 +42,8 @@ if let Some(ProtocolAction::EmitMeasurement(m)) = decoder.decode(&packet) {
 
 Feed each fresh advertisement once. Replaying cached packets on RSSI changes can falsely satisfy the nine-frame rule. Xiaomi detection requires a matching advertised name and service data. The frame format determines the variant.
 
+Mi Scale V2 can lock weight before impedance is ready. When `pending_weight_kg()` first returns a weight, start a host timer (for example, 5 seconds). Restart only for a changed weight and cancel when it clears. Call `flush_pending()` on timeout or scan end. A valid impedance frame or a step-off frame completes the reading automatically.
+
 For GATT models, check `confirm_gatt` and create a session with `create_session`. See the [architecture guide](https://github.com/ChyuWei/openscale-protocol-rs/blob/main/docs/ARCHITECTURE.md) for profile requirements, session handling and Keep SE validation notes.
 
 Run `cargo test --locked -p openscale-protocol` for the offline suite.

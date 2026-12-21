@@ -13,6 +13,7 @@ use crate::{
     uuid16,
 };
 
+// A service UUID filter can miss packets carrying only service or manufacturer data.
 const fn model(
     id: &'static str,
     display_name: &'static str,
@@ -211,9 +212,10 @@ fn mi_data(d: &DeviceInfo, service: Uuid, len: usize) -> Option<&[u8]> {
 fn mi(d: &DeviceInfo, service: Uuid) -> Option<Frame> {
     let (flags, pounds, raw, z) = if service == WEIGHT {
         let b = mi_data(d, WEIGHT, 10)?;
+        // Region-specific catty conversion is not supported.
         if b[0] & 0x10 != 0 {
             return None;
-        } // region-specific catty conversion is not supported
+        }
         (b[0], b[0] & 1 != 0, u16::from_le_bytes([b[1], b[2]]), None)
     } else {
         let b = mi_data(d, BODY, 13)?;
@@ -228,7 +230,10 @@ fn mi(d: &DeviceInfo, service: Uuid) -> Option<Frame> {
             (b[1] & 2 != 0 && (1..3000).contains(&ohms)).then(|| f32::from(ohms)),
         )
     };
-    if flags & 0x80 != 0 || raw == 0 {
+    if flags & 0x80 != 0 {
+        return (service == BODY).then_some(Frame::Removed);
+    }
+    if raw == 0 {
         return None;
     }
     let kg = if pounds {
@@ -239,9 +244,12 @@ fn mi(d: &DeviceInfo, service: Uuid) -> Option<Frame> {
     if kg > 300. {
         return None;
     }
-    Some(if flags & 0x20 != 0 {
-        Frame::Final(kg, z)
-    } else {
+    Some(if flags & 0x20 == 0 {
         Frame::Live(kg)
+    } else if service == BODY && z.is_none() {
+        // Weight can lock several seconds before the impedance reading arrives.
+        Frame::PendingImpedance(kg)
+    } else {
+        Frame::Final(kg, z)
     })
 }

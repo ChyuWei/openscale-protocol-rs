@@ -177,10 +177,8 @@ fn mi_variant_uses_service_data_and_flags() {
     let mut b = [2, 0x22, 0xea, 7, 1, 2, 3, 4, 5, 0xf4, 1, 0xb0, 0x36];
     check(v2, &mi(0x181b, &b), 70., Some(500.));
     assert!(ModelRegistry::detect(&mi(0x181d, &b)).is_empty());
-    b[1] = 0x20;
-    check(v2, &mi(0x181b, &b), 70., None);
     b[0] = 3;
-    check(v2, &mi(0x181b, &b), 63.503, None);
+    check(v2, &mi(0x181b, &b), 63.503, Some(500.));
     b[1] = 0xa2;
     assert!(decoder(v2).decode(&mi(0x181b, &b)).is_none());
     b[1] = 0;
@@ -189,6 +187,71 @@ fn mi_variant_uses_service_data_and_flags() {
         Some(A::EmitLiveWeight { .. })
     ));
 }
+fn mi_v2(flags: u8, raw: u16, ohms: u16) -> DeviceInfo {
+    let [lo, hi] = raw.to_le_bytes();
+    let [zl, zh] = ohms.to_le_bytes();
+    mi(0x181b, &[2, flags, 0xea, 7, 1, 2, 3, 4, 5, zl, zh, lo, hi])
+}
+
+#[test]
+fn mi_v2_waits_for_valid_impedance_and_publishes_once() {
+    let mut rx = decoder("xiaomi.mi_scale_v2");
+    for (flags, ohms) in [(0x20, 450), (0x20, 0), (0x22, 0), (0x22, 3000)] {
+        assert_eq!(
+            rx.decode(&mi_v2(flags, 14000, ohms)),
+            Some(A::EmitLiveWeight { weight_kg: 70. })
+        );
+        assert_eq!(rx.pending_weight_kg(), Some(70.));
+    }
+    let ready = mi_v2(0x22, 14000, 500);
+    let Some(A::EmitMeasurement(m)) = rx.decode(&ready) else {
+        panic!("missing final reading")
+    };
+    assert_eq!(m.weight_kg, 70.);
+    assert_eq!(m.bioimpedance[0].impedance_ohm, 500.);
+    assert_eq!(rx.pending_weight_kg(), None);
+    assert_eq!(rx.flush_pending(), None);
+    assert_eq!(rx.decode(&ready), None);
+}
+
+#[test]
+fn mi_v2_timeout_or_removal_flushes_only_the_last_stable_weight() {
+    for removed in [false, true] {
+        let mut rx = decoder("xiaomi.mi_scale_v2");
+        assert_eq!(rx.flush_pending(), None);
+        rx.decode(&mi_v2(0x20, 14000, 0));
+        rx.decode(&mi_v2(0x20, 14200, 0));
+        let action = if removed {
+            rx.decode(&mi_v2(0x80, 0, 0))
+        } else {
+            rx.flush_pending()
+        };
+        assert_eq!(
+            action,
+            Some(A::EmitMeasurement(Measurement {
+                weight_kg: 71.,
+                ..Default::default()
+            }))
+        );
+        assert_eq!(rx.flush_pending(), None);
+        assert_eq!(rx.decode(&mi_v2(0x22, 14200, 500)), None);
+    }
+}
+
+#[test]
+fn mi_v2_renewed_motion_cancels_the_pending_weight() {
+    let mut rx = decoder("xiaomi.mi_scale_v2");
+    rx.decode(&mi_v2(0x20, 14000, 0));
+    rx.decode(&mi_v2(0, 14100, 0));
+    assert_eq!(rx.pending_weight_kg(), None);
+    assert_eq!(rx.flush_pending(), None);
+    assert_eq!(rx.decode(&mi_v2(0x80, 0, 0)), None);
+    assert!(matches!(
+        rx.decode(&mi_v2(0x22, 14200, 500)),
+        Some(A::EmitMeasurement(_))
+    ));
+}
+
 #[test]
 fn short_and_unrelated_packets_do_not_publish() {
     for m in ModelRegistry::models()
